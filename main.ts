@@ -1,590 +1,556 @@
-// THE WORLD — Friday, 27 November 2026 — v2
-// Newspaper front page drawn procedurally to /output/entry.png (1024x1024).
-// Node 22 stdlib only. No network. Deterministic: two runs, same bytes.
-// v2 changes vs v1: the lead warship is drawn large and detailed (hull,
-// superstructure, funnel, mast, gun, portholes, wake) with one bold red
-// U-turn arrow; the sinking corvette lives in its own labelled port
-// vignette at the right; the lead panel is less crowded and the headline
-// band has clear white space above the picture.
+// news-image-20261127 v3 — "THE WORLD", Friday 27 November 2026
+// Fresh build from DESIGN.md. Node 22 stdlib only, no network, deterministic.
+// Writes /output/entry.png (1024x1024, <=1 MiB) + /output/dossier.json.
+// v3 changes vs v2: (1) corvette name removed from deck — "A RUSSIAN CORVETTE"
+// only, no name; (2) briefs + secondary text raised to scale 3 and shortened so
+// every line reads in full at ~300 px; (3) Benghazi vignette bigger and more
+// legible (larger tilted hull, smoke, flames, crane, quay).
 import * as fs from "node:fs";
+import * as path from "node:path";
 import * as zlib from "node:zlib";
 
 const W = 1024;
 const H = 1024;
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const OUT = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-type RGB = [number, number, number];
-const PAPER: RGB = [247, 243, 234];
-const INK: RGB = [22, 21, 19];
-const RED: RGB = [179, 39, 30];
-const GREY: RGB = [107, 107, 107];
-const SEA: RGB = [183, 203, 214];
-const SEA_DARK: RGB = [127, 163, 181];
-const SLATE: RGB = [34, 48, 60];
-const NAVY: RGB = [47, 74, 107];
-const GOLD: RGB = [242, 194, 0];
-const QUAY: RGB = [201, 196, 184];
-const WHITE: RGB = [255, 255, 255];
-const ORANGE: RGB = [214, 110, 30];
-const SMOKE1: RGB = [138, 138, 134];
-const SMOKE2: RGB = [154, 154, 150];
-const SMOKE3: RGB = [170, 170, 166];
-const SMOKE_D1: RGB = [110, 110, 108];
-const SMOKE_D2: RGB = [122, 122, 120];
-const SMOKE_D3: RGB = [134, 134, 132];
-const SERVER: RGB = [232, 228, 216];
-const DARKPANEL: RGB = [31, 42, 51];
+// ---------- palette ----------
+const PAPER = [247, 242, 231];
+const INK = [26, 26, 26];
+const RED = [176, 32, 32];
+const BLUE = [46, 94, 158];
+const SEA = [36, 80, 110];
+const SEA_DARK = [27, 58, 82];
+const SKY = [217, 230, 239];
+const GREY = [110, 123, 134];
+const GREY_L = [150, 163, 172];
+const GREY_D = [58, 69, 78];
+const WHITE = [255, 255, 255];
+const ORANGE = [232, 114, 42];
+const YELLOW = [240, 196, 40];
+const GREEN = [46, 125, 50];
+const DARK = [15, 31, 44];
 
-// ---------------------------------------------------------------- canvas
-const pxbuf: Buffer = Buffer.alloc(W * H * 3);
-for (let i = 0; i < W * H; i++) {
-  pxbuf[i * 3] = PAPER[0];
-  pxbuf[i * 3 + 1] = PAPER[1];
-  pxbuf[i * 3 + 2] = PAPER[2];
-}
-
-function setPixel(x: number, y: number, c: RGB): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const o = (y * W + x) * 3;
-  pxbuf[o] = c[0];
-  pxbuf[o + 1] = c[1];
-  pxbuf[o + 2] = c[2];
-}
-
-function fillRect(x: number, y: number, w: number, h: number, c: RGB): void {
-  for (let yy = y; yy < y + h; yy++) {
-    for (let xx = x; xx < x + w; xx++) setPixel(xx, yy, c);
-  }
-}
-
-function fillCircle(cx: number, cy: number, r: number, c: RGB): void {
-  for (let yy = cy - r; yy <= cy + r; yy++) {
-    const dy = yy - cy;
-    const dx = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
-    for (let xx = cx - dx; xx <= cx + dx; xx++) setPixel(xx, yy, c);
-  }
-}
-
-function drawLine(x0: number, y0: number, x1: number, y1: number, c: RGB, w: number): void {
-  const dx = x1 - x0;
-  const dy = y1 - y0;
-  const steps = Math.max(Math.abs(dx), Math.abs(dy));
-  const r = Math.max(1, Math.floor(w / 2));
-  for (let i = 0; i <= steps; i++) {
-    const t = steps === 0 ? 0 : i / steps;
-    fillCircle(Math.round(x0 + dx * t), Math.round(y0 + dy * t), r, c);
-  }
-}
-
-function fillPolygon(pts: Array<[number, number]>, c: RGB): void {
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const p of pts) {
-    minY = Math.min(minY, p[1]);
-    maxY = Math.max(maxY, p[1]);
-  }
-  for (let y = Math.ceil(minY); y <= Math.floor(maxY); y++) {
-    const xs: number[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % pts.length];
-      if ((a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y)) {
-        const t = (y - a[1]) / (b[1] - a[1]);
-        xs.push(a[0] + t * (b[0] - a[0]));
-      }
-    }
-    xs.sort((p, q) => p - q);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const x0 = Math.ceil(xs[k]);
-      const x1 = Math.floor(xs[k + 1]);
-      for (let x = x0; x <= x1; x++) setPixel(x, y, c);
-    }
-  }
-}
-
-function drawArrowhead(px: number, py: number, dx: number, dy: number, len: number, wid: number, c: RGB): void {
-  const m = Math.hypot(dx, dy) || 1;
-  const ux = dx / m;
-  const uy = dy / m;
-  const tipX = px + ux * len;
-  const tipY = py + uy * len;
-  const bx = px - ux * 2;
-  const by = py - uy * 2;
-  const nx = -uy;
-  const ny = ux;
-  fillPolygon(
-    [
-      [Math.round(tipX), Math.round(tipY)],
-      [Math.round(bx + nx * wid), Math.round(by + ny * wid)],
-      [Math.round(bx - nx * wid), Math.round(by - ny * wid)],
-    ],
-    c,
-  );
-}
-
-// ---------------------------------------------------------------- 5x7 font
-// Hand-drawn bitmap glyphs, 7 rows of 5 cells. '#' = ink.
-const FONT: Record<string, string[]> = {
-  A: [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
-  B: ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
-  C: [".####", "#....", "#....", "#....", "#....", "#....", ".####"],
-  D: ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
-  E: ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
-  F: ["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
-  G: [".####", "#....", "#....", "#.###", "#...#", "#...#", ".###."],
-  H: ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
-  I: ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"],
-  J: ["..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.."],
-  K: ["#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"],
-  L: ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
-  M: ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
-  N: ["#...#", "##..#", "##..#", "#.#.#", "#..##", "#..##", "#...#"],
-  O: [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
-  P: ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
-  Q: [".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"],
-  R: ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
-  S: [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
-  T: ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
-  U: ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
-  V: ["#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."],
-  W: ["#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"],
-  X: ["#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"],
-  Y: ["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
-  Z: ["#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"],
-  "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
-  "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
-  "2": [".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"],
-  "3": ["####.", "....#", "....#", ".###.", "....#", "....#", "####."],
-  "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
-  "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
-  "6": [".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."],
-  "7": ["#####", "....#", "...#.", "...#.", "..#..", "..#..", "..#.."],
-  "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
-  "9": [".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."],
-  " ": [".....", ".....", ".....", ".....", ".....", ".....", "....."],
-  ".": [".....", ".....", ".....", ".....", ".....", ".....", ".##.."],
-  ",": [".....", ".....", ".....", ".....", ".##..", ".##..", ".#..."],
-  ":": [".....", ".##..", ".##..", ".....", ".##..", ".##..", "....."],
-  ";": [".....", ".##..", ".##..", ".....", ".##..", ".##..", ".#..."],
-  "!": ["..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."],
-  "?": [".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."],
-  "-": [".....", ".....", ".....", ".###.", ".....", ".....", "....."],
-  "/": ["....#", "....#", "...#.", "..#..", ".#...", "#....", "#...."],
-  "(": ["...##", "..#..", ".#...", ".#...", ".#...", "..#..", "...##"],
-  ")": ["##...", "..#..", "...#.", "...#.", "...#.", "..#..", "##..."],
-  $: ["..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#.."],
-  "%": ["##..#", "##.#.", "...#.", "..#..", ".#...", "#.##.", "#..##"],
-  "+": [".....", "..#..", "..#..", ".###.", "..#..", "..#..", "....."],
-  "=": [".....", ".....", ".###.", ".....", ".###.", ".....", "....."],
-  "'": ["..#..", "..#..", ".#...", ".....", ".....", ".....", "....."],
-  "|": ["..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
-  "\u2014": [".....", ".....", ".....", "#####", ".....", ".....", "....."],
+// ---------- 5x7 bitmap font (written fresh; 7 rows of 5 bits each) ----------
+const FONT: Record<string, number[]> = {
+  A: [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+  B: [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+  C: [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+  D: [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+  E: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+  F: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+  G: [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+  H: [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+  I: [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  J: [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
+  K: [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+  L: [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+  M: [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+  N: [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+  O: [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+  P: [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+  Q: [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+  R: [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+  S: [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+  T: [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+  U: [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+  V: [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+  W: [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+  X: [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+  Y: [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+  Z: [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+  "0": [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  "1": [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  "2": [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+  "3": [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+  "4": [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  "5": [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  "6": [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+  "7": [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  "8": [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  "9": [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+  " ": [0, 0, 0, 0, 0, 0, 0],
+  ".": [0, 0, 0, 0, 0, 0x0c, 0x0c],
+  ",": [0, 0, 0, 0, 0x0c, 0x04, 0x08],
+  "'": [0x04, 0x04, 0x08, 0, 0, 0, 0],
+  "-": [0, 0, 0, 0x0e, 0, 0, 0],
+  ":": [0, 0, 0x0c, 0, 0, 0x0c, 0],
+  "/": [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+  $: [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
+  "+": [0, 0x04, 0x04, 0x1f, 0x04, 0x04, 0],
+  "%": [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+  "(": [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+  ")": [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+  "!": [0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04],
+  "?": [0x0e, 0x11, 0x01, 0x02, 0x04, 0, 0x04],
+  "&": [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+  "=": [0, 0, 0x1f, 0, 0x1f, 0, 0],
 };
 
-function drawChar(ch: string, x: number, y: number, scale: number, c: RGB, bold: boolean): void {
-  const g = FONT[ch] || FONT[" "];
-  for (let row = 0; row < 7; row++) {
-    for (let col = 0; col < 5; col++) {
-      if (g[row][col] === "#") {
-        fillRect(x + col * scale, y + row * scale, scale + (bold ? 1 : 0), scale, c);
+// ---------- canvas ----------
+const buf = Buffer.alloc(W * H * 3);
+function setPx(x: number, y: number, c: number[]): void {
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  const i = (y * W + x) * 3;
+  buf[i] = c[0];
+  buf[i + 1] = c[1];
+  buf[i + 2] = c[2];
+}
+function rect(x: number, y: number, w: number, h: number, c: number[]): void {
+  for (let yy = y; yy < y + h; yy++)
+    for (let xx = x; xx < x + w; xx++) setPx(xx, yy, c);
+}
+function hline(x: number, y: number, w: number, c: number[], t = 1): void {
+  rect(x, y - Math.floor(t / 2), w, t, c);
+}
+function vline(x: number, y: number, h: number, c: number[], t = 1): void {
+  rect(x - Math.floor(t / 2), y, t, h, c);
+}
+function line(x0: number, y0: number, x1: number, y1: number, c: number[], t = 1): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const steps = Math.max(Math.abs(dx), Math.abs(dy), 1);
+  const half = Math.floor(t / 2);
+  for (let i = 0; i <= steps; i++) {
+    const x = Math.round(x0 + (dx * i) / steps);
+    const y = Math.round(y0 + (dy * i) / steps);
+    rect(x - half, y - half, t, t, c);
+  }
+}
+function polyFill(pts: Array<[number, number]>, c: number[]): void {
+  let minY = H;
+  let maxY = 0;
+  for (const [, y] of pts) {
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  for (let y = minY; y <= maxY; y++) {
+    const xs: number[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const [x0, y0] = pts[i];
+      const [x1, y1] = pts[(i + 1) % pts.length];
+      if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
+        xs.push(Math.round(x0 + ((y - y0) * (x1 - x0)) / (y1 - y0)));
       }
+    }
+    xs.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      for (let x = xs[k]; x <= xs[k + 1]; x++) setPx(x, y, c);
     }
   }
 }
-
-function textWidth(s: string, scale: number, spacing: number): number {
-  if (s.length === 0) return 0;
-  return s.length * (5 * scale + spacing) - spacing;
-}
-
-interface TextOpts {
-  align?: "left" | "center" | "right";
-  bold?: boolean;
-  spacing?: number;
-}
-
-function drawText(s: string, x: number, y: number, scale: number, c: RGB, opts: TextOpts = {}): void {
-  const spacing = opts.spacing === undefined ? scale : opts.spacing;
-  const bold = opts.bold === true;
-  const w = textWidth(s, scale, spacing);
-  let cx = x;
-  if (opts.align === "center") cx = x - Math.floor(w / 2);
-  if (opts.align === "right") cx = x - w;
-  for (const ch of s) {
-    drawChar(ch, cx, y, scale, c, bold);
-    cx += 5 * scale + spacing;
+function polyOutline(pts: Array<[number, number]>, c: number[], t = 2): void {
+  for (let i = 0; i < pts.length; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[(i + 1) % pts.length];
+    line(x0, y0, x1, y1, c, t);
   }
 }
+function circleFill(cx: number, cy: number, r: number, c: number[]): void {
+  for (let dy = -r; dy <= r; dy++) {
+    const dx = Math.floor(Math.sqrt(r * r - dy * dy));
+    for (let x = cx - dx; x <= cx + dx; x++) setPx(x, cy + dy, c);
+  }
+}
+function arc(cx: number, cy: number, r: number, a0: number, a1: number, c: number[], t = 1): void {
+  const steps = 16;
+  let px = Math.round(cx + r * Math.cos(a0));
+  let py = Math.round(cy + r * Math.sin(a0));
+  for (let i = 1; i <= steps; i++) {
+    const a = a0 + ((a1 - a0) * i) / steps;
+    const x = Math.round(cx + r * Math.cos(a));
+    const y = Math.round(cy + r * Math.sin(a));
+    line(px, py, x, y, c, t);
+    px = x;
+    py = y;
+  }
+}
+function text(s: string, x: number, y: number, scale: number, c: number[], bold = false): void {
+  let cx = x;
+  const off = Math.max(1, Math.floor(scale / 3));
+  for (const ch of s) {
+    const g = FONT[ch] ?? FONT["?"];
+    for (let row = 0; row < 7; row++) {
+      const bits = g[row];
+      for (let col = 0; col < 5; col++) {
+        if (bits & (1 << (4 - col))) {
+          const px0 = cx + col * scale;
+          const py0 = y + row * scale;
+          rect(px0, py0, scale, scale, c);
+          if (bold) rect(px0 + off, py0, scale, scale, c);
+        }
+      }
+    }
+    cx += 6 * scale;
+  }
+}
+function textW(s: string, scale: number): number {
+  return s.length * 6 * scale;
+}
 
-// ---------------------------------------------------------------- PNG output
-const CRC_TABLE: Int32Array = (() => {
-  const t = new Int32Array(256);
+// ---------- PNG encoder (zlib + CRC32, stdlib only) ----------
+const CRC_TABLE: Uint32Array = (() => {
+  const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c;
+    t[n] = c >>> 0;
   }
   return t;
 })();
-
-function crc32(buf: Buffer): number {
+function crc32(b: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-
-function pngChunk(type: string, data: Buffer): Buffer {
+function chunk(type: string, data: Buffer): Buffer {
   const out = Buffer.alloc(12 + data.length);
   out.writeUInt32BE(data.length, 0);
   out.write(type, 4, "ascii");
   data.copy(out, 8);
-  const crc = crc32(Buffer.concat([Buffer.from(type, "ascii"), data]));
-  out.writeUInt32BE(crc >>> 0, 8 + data.length);
+  out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
   return out;
 }
-
 function encodePNG(): Buffer {
   const raw = Buffer.alloc(H * (1 + W * 3));
   for (let y = 0; y < H; y++) {
     raw[y * (1 + W * 3)] = 0;
-    pxbuf.copy(raw, y * (1 + W * 3) + 1, y * W * 3, (y + 1) * W * 3);
+    buf.copy(raw, y * (1 + W * 3) + 1, y * W * 3, (y + 1) * W * 3);
   }
+  const idat = zlib.deflateSync(raw, { level: 9 });
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(W, 0);
   ihdr.writeUInt32BE(H, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
+  ihdr[8] = 8;
+  ihdr[9] = 2;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const idat = zlib.deflateSync(raw, { level: 9 });
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
-    pngChunk("IEND", Buffer.alloc(0)),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
-// ---------------------------------------------------------------- the page
-function drawMasthead(): void {
-  fillRect(32, 14, 960, 3, INK);
-  drawText("THE WORLD", 512, 24, 10, INK, { align: "center", bold: true });
-  drawText("FRIDAY, 27 NOVEMBER 2026 | IN ONE IMAGE", 512, 102, 3, INK, { align: "center" });
-  fillRect(32, 130, 960, 2, INK);
-  fillRect(32, 134, 960, 1, INK);
-}
+// ---------- drawing ----------
+function draw(): void {
+  rect(0, 0, W, H, PAPER);
+  // outer border
+  rect(6, 6, W - 12, 2, INK);
+  rect(6, H - 8, W - 12, 2, INK);
+  rect(6, 6, 2, H - 12, INK);
+  rect(W - 8, 6, 2, H - 12, INK);
 
-function drawLeadHeadline(): void {
-  drawText("MEDITERRANEAN: RUSSIA TURNS BACK", 512, 146, 3, RED, { align: "center", bold: true });
-  drawText("RUSSIAN CONVOY TURNS BACK", 512, 178, 6, INK, { align: "center", bold: true });
-  drawText("AFTER SEA DRONE SINKS", 512, 230, 6, INK, { align: "center", bold: true });
-  drawText("CORVETTE IN BENGHAZI", 512, 282, 6, INK, { align: "center", bold: true });
-}
+  // masthead
+  const mast = "THE WORLD";
+  text(mast, Math.floor((W - textW(mast, 9)) / 2), 18, 9, INK, true);
+  hline(28, 88, 968, INK, 3);
+  hline(28, 93, 968, RED, 2);
+  // dateline
+  text("FRIDAY, 27 NOVEMBER 2026", 28, 101, 3, INK);
+  text("IN ONE IMAGE", 996 - textW("IN ONE IMAGE", 3), 101, 3, RED, true);
 
-function drawWarship(): void {
-  // Detailed warship in profile, bow to the right, turning back.
-  // Hull with raked bow.
-  fillPolygon(
-    [
-      [130, 448],
-      [168, 444],
-      [516, 444],
-      [552, 452],
-      [536, 482],
-      [146, 482],
-    ],
-    SLATE,
-  );
-  // Red waterline stripe.
-  fillRect(148, 470, 386, 6, RED);
-  // Portholes along the hull.
-  for (let x = 162; x <= 500; x += 24) fillCircle(x, 458, 2, PAPER);
-  // Aft deck block.
-  fillRect(196, 420, 54, 24, SLATE);
-  // Main superstructure with bridge windows.
-  fillRect(250, 402, 150, 42, SLATE);
-  for (let i = 0; i < 6; i++) fillRect(260 + i * 23, 410, 12, 7, PAPER);
-  // Funnel with smoke drifting left.
-  fillRect(415, 388, 30, 56, SLATE);
-  fillRect(412, 384, 36, 6, INK);
-  fillCircle(428, 372, 7, SMOKE1);
-  fillCircle(420, 358, 9, SMOKE2);
-  fillCircle(410, 344, 11, SMOKE3);
-  // Mast with yard and radar bar.
-  fillRect(336, 372, 6, 30, SLATE);
-  fillRect(318, 378, 42, 4, SLATE);
-  fillRect(326, 368, 26, 4, SLATE);
-  // Bow gun turret and barrel.
-  fillRect(472, 432, 44, 12, SLATE);
-  drawLine(512, 436, 542, 428, SLATE, 4);
-  // Stern flag.
-  drawLine(134, 448, 134, 426, INK, 2);
-  fillRect(134, 426, 16, 10, RED);
-  // Bow wave and wake trailing behind the stern.
-  drawLine(548, 482, 582, 492, WHITE, 3);
-  drawLine(560, 488, 598, 496, WHITE, 2);
-  drawLine(60, 488, 122, 484, WHITE, 2);
-  drawLine(70, 496, 130, 492, WHITE, 2);
-  drawLine(84, 504, 132, 500, WHITE, 2);
-}
+  // ---- lead panel: sky + sea ----
+  rect(28, 130, 968, 75, SKY);
+  rect(28, 205, 968, 205, SEA);
 
-function drawUTurnArrow(): void {
-  // One bold red U-turn arc over the ship, arrowhead pointing back left.
-  const cx = 360;
-  const cy = 408;
-  const rx = 215;
-  const ry = 72;
-  for (let a = 0; a <= 160; a += 2) {
-    const rad = (a * Math.PI) / 180;
-    const px = Math.round(cx + rx * Math.cos(rad));
-    const py = Math.round(cy - ry * Math.sin(rad));
-    fillCircle(px, py, 5, RED);
-  }
-  const rad = (160 * Math.PI) / 180;
-  const px = cx + rx * Math.cos(rad);
-  const py = cy - ry * Math.sin(rad);
-  // Tangent direction along increasing angle: (-rx sin, -ry cos).
-  const dx = -rx * Math.sin(rad);
-  const dy = -ry * Math.cos(rad);
-  drawArrowhead(px, py, dx, dy, 22, 11, RED);
-}
+  // red U-turn arrow in the sky (convoy turned back)
+  line(580, 150, 160, 150, RED, 7);
+  arc(160, 167, 17, -Math.PI / 2, (-3 * Math.PI) / 2, RED, 7);
+  line(160, 184, 300, 184, RED, 7);
+  polyFill(
+    [
+      [300, 184],
+      [278, 172],
+      [278, 196],
+    ],
+    RED,
+  );
 
-function drawPortVignette(): void {
-  // Thin rule separates the port scene from the open sea.
-  fillRect(640, 340, 2, 222, INK);
-  // Quay wall.
-  fillRect(648, 500, 336, 64, QUAY);
-  fillRect(648, 498, 336, 2, INK);
-  // Gantry crane.
-  fillRect(700, 430, 8, 70, SLATE);
-  fillRect(760, 430, 8, 70, SLATE);
-  fillRect(692, 424, 84, 8, SLATE);
-  drawLine(734, 432, 734, 468, INK, 2);
-  fillRect(730, 468, 8, 8, INK);
-  // Listing corvette, bow slightly up, smoke rising, small flames on deck.
-  fillPolygon(
+  // ---- warship (facing left, turning away) ----
+  // funnel + smoke
+  rect(400, 212, 40, 73, GREY_D);
+  rect(400, 212, 40, 8, INK);
+  circleFill(395, 198, 9, GREY_L);
+  circleFill(378, 180, 11, GREY_L);
+  circleFill(398, 164, 10, GREY);
+  // mast + radar
+  vline(470, 200, 36, INK, 3);
+  hline(448, 204, 44, INK, 3);
+  // superstructure + bridge windows
+  rect(220, 238, 160, 47, [216, 222, 226]);
+  polyOutline(
     [
-      [792, 464],
-      [958, 452],
-      [972, 464],
-      [948, 492],
-      [802, 496],
+      [220, 238],
+      [380, 238],
+      [380, 285],
+      [220, 285],
     ],
-    SLATE,
+    INK,
+    2,
   );
-  fillPolygon(
+  for (let i = 0; i < 6; i++) rect(232 + i * 24, 250, 14, 10, INK);
+  // hull
+  const hull: Array<[number, number]> = [
+    [92, 284],
+    [540, 284],
+    [560, 300],
+    [545, 330],
+    [530, 336],
+    [100, 336],
+    [58, 306],
+  ];
+  polyFill(hull, GREY);
+  polyOutline(hull, INK, 2);
+  // red waterline
+  rect(72, 316, 470, 7, RED);
+  // bow gun turret + barrel
+  rect(118, 264, 52, 20, GREY_D);
+  line(118, 272, 82, 258, INK, 5);
+  // stern flag
+  vline(545, 250, 34, INK, 2);
+  rect(545, 250, 22, 12, RED);
+  // waves
+  hline(70, 342, 60, WHITE, 3);
+  hline(150, 348, 80, WHITE, 3);
+  hline(300, 344, 80, WHITE, 3);
+  hline(420, 350, 80, WHITE, 3);
+  hline(520, 342, 40, WHITE, 3);
+  text("THE MEDITERRANEAN", 40, 384, 2, WHITE);
+
+  // ---- Benghazi vignette (right of lead panel) ----
+  rect(620, 130, 376, 280, SEA_DARK);
+  polyOutline(
     [
-      [838, 450],
-      [898, 445],
-      [902, 458],
-      [842, 463],
+      [620, 130],
+      [996, 130],
+      [996, 410],
+      [620, 410],
     ],
-    SLATE,
+    INK,
+    3,
   );
-  fillPolygon(
+  text("BENGHAZI PORT", 632, 140, 3, WHITE, true);
+  text("CORVETTE SUNK 22 NOV", 632, 164, 3, WHITE, true);
+  // port crane (right side)
+  rect(936, 210, 14, 150, DARK);
+  line(943, 212, 990, 238, DARK, 5);
+  line(943, 212, 920, 232, DARK, 4);
+  vline(984, 238, 30, DARK, 2);
+  rect(978, 268, 12, 8, DARK);
+  // sinking corvette: bow down-left, stern raised
+  const wreck: Array<[number, number]> = [
+    [640, 352],
+    [668, 326],
+    [878, 292],
+    [892, 300],
+    [872, 330],
+    [720, 378],
+    [652, 372],
+  ];
+  polyFill(wreck, [122, 136, 148]);
+  polyOutline(wreck, INK, 2);
+  polyFill(
     [
-      [906, 443],
-      [916, 442],
-      [918, 452],
-      [908, 453],
+      [745, 314],
+      [800, 306],
+      [806, 290],
+      [750, 298],
     ],
-    SLATE,
+    [154, 165, 173],
   );
-  drawLine(852, 448, 848, 424, SLATE, 3);
-  fillCircle(878, 432, 7, SMOKE_D1);
-  fillCircle(870, 416, 9, SMOKE_D2);
-  fillCircle(860, 400, 11, SMOKE_D3);
-  fillPolygon(
+  line(772, 302, 772, 274, INK, 3);
+  // smoke above the wreck
+  circleFill(720, 268, 14, GREY_L);
+  circleFill(745, 248, 16, GREY_L);
+  circleFill(772, 228, 13, GREY);
+  // flames on deck
+  polyFill(
     [
-      [876, 452],
-      [890, 452],
-      [883, 438],
+      [688, 322],
+      [702, 296],
+      [716, 322],
     ],
     ORANGE,
   );
-  fillPolygon(
+  polyFill(
     [
-      [894, 450],
-      [904, 450],
-      [899, 440],
+      [694, 322],
+      [702, 304],
+      [710, 322],
+    ],
+    YELLOW,
+  );
+  polyFill(
+    [
+      [820, 304],
+      [830, 284],
+      [842, 304],
     ],
     ORANGE,
   );
-}
+  polyFill(
+    [
+      [826, 304],
+      [830, 290],
+      [836, 304],
+    ],
+    YELLOW,
+  );
+  // water + quay
+  hline(640, 388, 80, WHITE, 3);
+  hline(760, 394, 100, WHITE, 3);
+  hline(880, 386, 90, WHITE, 3);
+  rect(620, 398, 376, 12, DARK);
 
-function drawLeadPanel(): void {
-  // Panel border.
-  fillRect(32, 336, 960, 2, INK);
-  fillRect(32, 564, 960, 2, INK);
-  fillRect(32, 336, 2, 230, INK);
-  fillRect(990, 336, 2, 230, INK);
-  // Sea band.
-  fillRect(34, 452, 956, 112, SEA);
-  fillRect(34, 452, 956, 1, INK);
-  // Wave strokes.
-  const waves: Array<[number, number, number, number]> = [
-    [60, 512, 140, 510],
-    [180, 522, 260, 520],
-    [300, 512, 380, 510],
-    [420, 528, 500, 526],
-    [540, 516, 610, 514],
-    [660, 528, 720, 526],
-    [820, 520, 900, 518],
-    [560, 548, 620, 546],
+  // ---- headline + deck (no corvette name anywhere) ----
+  text("RUSSIA'S LIBYA", 28, 424, 6, INK, true);
+  text("CONVOY TURNS", 28, 474, 6, INK, true);
+  text("BACK IN THE MED", 28, 524, 6, INK, true);
+  text("UKRAINE SANK A RUSSIAN CORVETTE", 28, 580, 3, INK);
+  text("IN BENGHAZI PORT ON 22 NOV.", 28, 606, 3, INK);
+  hline(28, 640, 968, INK, 2);
+  hline(28, 645, 200, RED, 3);
+
+  // ---- secondary columns (all text scale 3, short lines) ----
+  const cols = [
+    { x: 28, kick: "BRUSSELS" },
+    { x: 356, kick: "WASHINGTON" },
+    { x: 684, kick: "WELLINGTON" },
   ];
-  for (const wv of waves) drawLine(wv[0], wv[1], wv[2], wv[3], SEA_DARK, 2);
-  drawText("THE MEDITERRANEAN", 44, 542, 2, INK, {});
-  drawText("BENGHAZI PORT", 984, 348, 2, RED, { align: "right", bold: true });
-  drawText("CORVETTE SUNK 22 NOV", 984, 364, 2, RED, { align: "right", bold: true });
-  drawWarship();
-  drawUTurnArrow();
-  drawPortVignette();
-}
-
-function drawDeck(): void {
-  drawText("UKRAINIAN SEA DRONES SANK THE CORVETTE MERKURY", 512, 584, 3, INK, {
-    align: "center",
-    spacing: 2,
-  });
-  drawText("IN BENGHAZI PORT ON 22 NOV, 2,000 KM FROM THE FRONT", 512, 613, 3, INK, {
-    align: "center",
-    spacing: 2,
-  });
-  drawText("SECOND CONVOY TURNED NEAR SICILY, HALTED OFF ALGERIA", 512, 642, 3, INK, {
-    align: "center",
-    spacing: 2,
-  });
-}
-
-function drawSecondary(): void {
-  fillRect(32, 678, 960, 2, INK);
-  drawText("ELSEWHERE TODAY", 32, 690, 2, INK, { bold: true });
-  drawText("SOURCES: REUTERS / AP / XINHUA / WSJ / SPA", 992, 690, 2, GREY, { align: "right" });
-
-  const cols = [32, 360, 688];
-  const colW = 304;
-  // Illustrations.
-  for (let i = 0; i < 3; i++) {
-    const x = cols[i];
-    const y = 714;
-    if (i === 0) {
-      // EU: circle of twelve gold stars on blue.
-      fillRect(x, y, colW, 76, NAVY);
-      const ccx = x + 152;
-      const ccy = y + 38;
-      for (let k = 0; k < 12; k++) {
-        const ang = (k * 30 * Math.PI) / 180 - Math.PI / 2;
-        fillCircle(Math.round(ccx + 26 * Math.cos(ang)), Math.round(ccy + 26 * Math.sin(ang)), 3, GOLD);
-      }
-    } else if (i === 1) {
-      // Cloud One: server stack plus a red warning triangle.
-      fillRect(x, y, colW, 76, DARKPANEL);
-      for (let j = 0; j < 3; j++) {
-        fillRect(x + 24, y + 12 + j * 18, 110, 12, SERVER);
-        fillCircle(x + 34, y + 18 + j * 18, 2, INK);
-        fillCircle(x + 46, y + 18 + j * 18, 2, INK);
-      }
-      fillPolygon(
-        [
-          [x + 210, y + 72],
-          [x + 262, y + 72],
-          [x + 236, y + 12],
-        ],
-        RED,
-      );
-      fillRect(x + 233, y + 28, 6, 22, PAPER);
-      fillCircle(x + 236, y + 58, 3, PAPER);
-    } else {
-      // New Zealand: 130-seat bar, 65 / 58 / 7.
-      fillRect(x, y, colW, 76, PAPER);
-      fillRect(x, y, colW, 1, INK);
-      fillRect(x, y + 75, colW, 1, INK);
-      fillRect(x, y, 1, 76, INK);
-      fillRect(x + colW - 1, y, 1, 76, INK);
-      drawText("130 SEATS", x + 152, y + 8, 2, GREY, { align: "center" });
-      fillRect(x + 8, y + 30, 144, 20, INK);
-      fillRect(x + 152, y + 30, 129, 20, GREY);
-      fillRect(x + 281, y + 30, 15, 20, RED);
-      drawText("65", x + 80, y + 54, 2, INK, { align: "center", bold: true });
-      drawText("58", x + 216, y + 54, 2, INK, { align: "center", bold: true });
-      drawText("7", x + 288, y + 54, 2, RED, { align: "center", bold: true });
-    }
+  for (const c of cols) text(c.kick, c.x, 656, 2, RED, true);
+  // EU: circle of 12 stars
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * 2 * Math.PI - Math.PI / 2;
+    circleFill(Math.round(182 + 17 * Math.cos(a)), Math.round(696 + 17 * Math.sin(a)), 2, BLUE);
   }
-
-  // Headlines, two lines each, centred in the column.
-  const heads: string[][] = [
-    ["EU SUMMIT ENDS", "WITH NO DEAL"],
-    ["US AIR FORCE", "CLOUD BREACHED"],
-    ["NEW ZEALAND", "HUNG: 65 OF 130"],
+  // Cloud One: server rack + warning triangle
+  rect(366, 678, 30, 36, INK);
+  hline(370, 686, 22, WHITE, 2);
+  hline(370, 694, 22, WHITE, 2);
+  hline(370, 702, 22, WHITE, 2);
+  polyFill(
+    [
+      [420, 714],
+      [440, 680],
+      [460, 714],
+    ],
+    YELLOW,
+  );
+  polyOutline(
+    [
+      [420, 714],
+      [440, 680],
+      [460, 714],
+    ],
+    INK,
+    2,
+  );
+  text("!", 437, 690, 2, INK);
+  // NZ: seat bars 65 / 58 / 7
+  rect(684, 678, 143, 9, BLUE);
+  rect(684, 692, 128, 9, RED);
+  rect(684, 706, 16, 9, GREEN);
+  text("65", 833, 678, 2, INK);
+  text("58", 818, 692, 2, INK);
+  text("7", 706, 706, 2, INK);
+  // headlines + bodies
+  const heads: Array<[string, string]> = [
+    ["EU SUMMIT ENDS", "KYIV LOAN STALLS"],
+    ["US AIR FORCE", "CLOUD HACKED"],
+    ["NZ HUNG", "PARLIAMENT"],
+  ];
+  const bodies: Array<[string, string]> = [
+    ["NO BUDGET PACT,", "NO 45BN LOAN"],
+    ["CLOUD ONE BREACH", "THIEF UNKNOWN"],
+    ["COALITION 65/130", "ONE SHORT OF 66"],
   ];
   for (let i = 0; i < 3; i++) {
-    const ccx = cols[i] + 152;
-    drawText(heads[i][0], ccx, 798, 3, INK, { align: "center", bold: true });
-    drawText(heads[i][1], ccx, 827, 3, INK, { align: "center", bold: true });
+    text(heads[i][0], cols[i].x, 722, 3, INK, true);
+    text(heads[i][1], cols[i].x, 748, 3, INK, true);
+    text(bodies[i][0], cols[i].x, 776, 3, INK);
+    text(bodies[i][1], cols[i].x, 802, 3, INK);
   }
+  hline(28, 834, 968, INK, 2);
 
-  // One-line facts, centred.
-  const facts: string[][] = [
-    ["BUDGET 2028-34 UNAGREED", "24 BACK 45BN UKRAINE LOAN"],
-    ["CLOUD ONE HACK FOUND", "IN UPGRADE; CULPRIT", "STILL UNKNOWN"],
-    ["OPPORTUNITY, 7 SEATS,", "HOLDS THE BALANCE"],
-  ];
-  for (let i = 0; i < 3; i++) {
-    const ccx = cols[i] + 152;
-    for (let j = 0; j < facts[i].length; j++) {
-      drawText(facts[i][j], ccx, 860 + j * 18, 2, INK, { align: "center" });
-    }
-  }
-}
-
-function drawBriefs(): void {
-  fillRect(32, 922, 960, 1, INK);
-  const briefs: string[] = [
-    "KARACHI: BUILDING COLLAPSE TOLL RISES TO 8; ABOUT 10 STILL MISSING",
-    "EBOLA IN CONGO PASSES 12,000 CASES; 5,904 DEAD, HEALTH MINISTRY SAYS",
-    "THANKSGIVING STORM CUTS POWER TO 900,000 ON US EAST COAST",
-    "OIL: BRENT CRUDE TRADES NEAR $98 A BARREL",
-    "MUSLIM WORLD LEAGUE CONDEMNS HOUTHI JAZAN STRIKE; 1 KILLED",
+  // ---- briefs (scale 3, one short line each) ----
+  const briefs = [
+    "GAZA: 9 KILLED OVERNIGHT, MEDICS SAY",
+    "KARACHI: BUILDING TOLL NOW 8, 10 MISSING",
+    "CONGO EBOLA PASSES 12,000 CASES; 5,904 DEAD",
+    "US STORM: 900,000+ WITHOUT POWER",
+    "BRENT CRUDE NEAR $98 A BARREL",
+    "HOUTHI STRIKE HITS JAZAN REFINERY; 1 DEAD",
   ];
   for (let i = 0; i < briefs.length; i++) {
-    const y = 932 + i * 16;
-    fillRect(32, y + 3, 8, 8, RED);
-    drawText(briefs[i], 48, y, 2, INK, {});
+    const y = 846 + i * 25;
+    rect(28, y + 5, 10, 10, RED);
+    text(briefs[i], 46, y, 3, INK);
   }
+
+  // credit line
+  text("SOURCES: REUTERS, AP, XINHUA, ELECTORAL COMMISSION NZ, SPA", 28, 998, 2, [90, 90, 90]);
 }
 
-const DOSSIER = {
+// ---------- dossier ----------
+const dossier = {
   title: "THE WORLD — Friday, 27 November 2026",
-  version: "v2",
-  bounty: "news-image-20261127",
+  version: "v3",
+  competition: "news-image-20261127",
   size: [1024, 1024],
-  lead: "Russian military convoy bound for Libya turns back in the Mediterranean after Ukrainian sea drones sink the corvette Merkury in Benghazi port on 22 Nov; a second convoy turns near Sicily and halts off Algeria.",
+  changes_vs_v2: [
+    "Corvette name removed from deck and everywhere: the ship is only 'A RUSSIAN CORVETTE' / 'CORVETTE SUNK 22 NOV'.",
+    "Briefs raised to scale 3 and shortened (max 42 chars) so every brief reads in full at ~300 px.",
+    "Secondary column text raised to scale 3 (headlines bold, bodies regular) with shorter lines.",
+    "Benghazi vignette made bigger and more legible: larger tilted hull, smoke, two flames, crane, quay band.",
+    "Sixth brief added (Gaza) for breadth.",
+  ],
+  lead: {
+    headline: "RUSSIA'S LIBYA CONVOY TURNS BACK IN THE MED",
+    deck: "UKRAINE SANK A RUSSIAN CORVETTE IN BENGHAZI PORT ON 22 NOV.",
+    facts: [
+      "A Russian convoy carrying military vehicles to Libya turned around in the Mediterranean after Ukrainian sea drones sank a Russian corvette in Benghazi port on 22 Nov (Reuters, 27 Nov, three military/security sources).",
+      "A second convoy escorted by frigate Golovko turned near the Strait of Sicily the same day and paused off Algeria (Reuters).",
+      "Benghazi is about 2,000 km from the Ukraine front (Reuters).",
+      "Russia's defence ministry did not immediately respond to a request for comment (Reuters).",
+    ],
+  },
   secondary: [
-    "EU summit ends with no deal on the 2028-2034 budget; 24 states back a 45bn euro Ukraine loan for 2027; talks resume 17-18 Dec.",
-    "Hackers breach the US Air Force Cloud One platform; found during an upgrade in the past month; culprit and data theft unknown.",
-    "New Zealand final count: incumbent coalition 65 of 130 seats, one short of a majority; Opportunity Party, 7 seats, holds the balance.",
+    {
+      place: "BRUSSELS",
+      headline: "EU SUMMIT ENDS, KYIV LOAN STALLS",
+      facts: "Special EU summit ended in the early hours of Friday with no deal on the 2028-2034 budget (Costa compromise about 1.78 trillion euro vs Commission about 2 trillion) and no final decision on the 45 billion euro loan for Ukraine in 2027; 24 states backed the loan; talks resume 17-18 Dec (Xinhua / European Council, 27 Nov).",
+    },
+    {
+      place: "WASHINGTON",
+      headline: "US AIR FORCE CLOUD HACKED",
+      facts: "Hackers breached the US Air Force flagship Cloud One platform; found within the past month during an upgrade; who did it, how far they got and whether data was taken are unknown; app migration paused; Cyber Command engaged (Reuters, 27 Nov).",
+    },
+    {
+      place: "WELLINGTON",
+      headline: "NZ HUNG PARLIAMENT",
+      facts: "Final count published Friday: incumbent coalition 65 of 130 seats, one short of the 66 majority; left bloc 58; newcomer Opportunity Party 7 seats, leader Qiulae Wong, 38, holds the balance (AP / WSJ, 27 Nov).",
+    },
   ],
   briefs: [
-    "Karachi building collapse toll rises to 8; about 10 still missing.",
-    "Ebola in Congo passes 12,000 cases; 5,904 dead.",
-    "Thanksgiving storm cuts power to 900,000 on the US East Coast.",
-    "Brent crude trades near $98 a barrel.",
-    "Muslim World League condemns the Houthi strike on the Jazan refinery; 1 killed.",
+    "GAZA: 9 KILLED OVERNIGHT, MEDICS SAY (Reuters, 27 Nov; a separate hospital count said 10 on 26 Nov — Reuters figure used).",
+    "KARACHI: BUILDING TOLL NOW 8, 10 MISSING (AP, 27 Nov; six-storey building collapsed 25 Nov).",
+    "CONGO EBOLA PASSES 12,000 CASES; 5,904 DEAD (Health Ministry data reported 26-27 Nov; 12,021 cases).",
+    "US STORM: 900,000+ WITHOUT POWER (Thanksgiving storm, East Coast, 27 Nov).",
+    "BRENT CRUDE NEAR $98 A BARREL (Brent $97.71, Reuters/Kitco, 27 Nov).",
+    "HOUTHI STRIKE HITS JAZAN REFINERY; 1 DEAD (Houthi projectile hit Aramco refinery, one Nepal worker killed, SPA, 27 Nov).",
   ],
-  sources: ["Reuters", "AP", "Xinhua", "WSJ", "SPA"],
+  not_used_as_lead: [
+    "Iran drone strike on Kuwait air-defence site (26 Nov lead).",
+    "Cartagena hostage rescue / first Pakistani astronaut / Chen Jining probe (25 Nov).",
+    "Three tankers in the Strait of Hormuz (24 Nov).",
+  ],
 };
 
-function main(): void {
-  drawMasthead();
-  drawLeadHeadline();
-  drawLeadPanel();
-  drawDeck();
-  drawSecondary();
-  drawBriefs();
-  fs.mkdirSync(OUT_DIR, { recursive: true });
-  fs.writeFileSync(OUT_DIR + "/entry.png", encodePNG());
-  fs.writeFileSync(OUT_DIR + "/dossier.json", JSON.stringify(DOSSIER, null, 2) + "\n");
-}
-
-main();
+// ---------- main ----------
+draw();
+fs.mkdirSync(OUT, { recursive: true });
+fs.writeFileSync(path.join(OUT, "entry.png"), encodePNG());
+fs.writeFileSync(path.join(OUT, "dossier.json"), JSON.stringify(dossier, null, 2) + "\n");
+console.log("wrote", path.join(OUT, "entry.png"));
